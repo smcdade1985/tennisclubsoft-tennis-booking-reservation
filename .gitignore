@@ -1,0 +1,26 @@
+# Credentials & sessions — never commit these
+auth_ids.json
+token.json
+email_config.py
+site_config.py
+calendar_credentials.json
+
+# Recon captures — HAR and snapshots contain live session cookies
+*.har
+ids_snap_*.html
+ids_snap_*.png
+*.png
+
+# Claude Code internals
+.claude/
+
+# Logs & history
+*.log
+booking_history.csv
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
