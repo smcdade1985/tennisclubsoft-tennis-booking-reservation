@@ -5,6 +5,12 @@ RacquetClubSoft platform. This is a fresh build for a new platform, but it
 reuses proven scaffolding from a prior bot (`~/tennis-booking`, which targeted
 a different site called Activity Messenger).
 
+> **PAUSED (2026-07-17):** off-season — no bookings needed until winter. The
+> Windows Task Scheduler job "IDS Tennis Booking" is **disabled** (not
+> deleted, so its trigger config is preserved). Re-enable manually in late
+> fall with `Enable-ScheduledTask -TaskName "IDS Tennis Booking"` when
+> booking resumes.
+
 ## Goal
 
 **Wednesdays only.** Log in the instant the reservation window opens (7:00
