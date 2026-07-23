@@ -1,14 +1,17 @@
 # Credentials & sessions — never commit these
-auth_ids.json
+auth_tennisclubsoft.json
 token.json
 email_config.py
 site_config.py
 calendar_credentials.json
 
+# Personal/partner roster — names, member IDs, emails — never commit this
+partners_config.py
+
 # Recon captures — HAR and snapshots contain live session cookies
 *.har
-ids_snap_*.html
-ids_snap_*.png
+tennisclubsoft_snap_*.html
+tennisclubsoft_snap_*.png
 *.png
 
 # Claude Code internals

@@ -1,7 +1,7 @@
 """
 Books a hard court on a tennis club's RacquetClubSoft platform for
 8:00-9:30 PM the following Wednesday, adding a second player from the
-PARTNERS roster (the default partner by default).
+PARTNERS roster defined in the gitignored partners_config.py.
 
 Run via Windows Task Scheduler at ~06:59:50, Wednesdays only. The
 reservation window opens at exactly 7:00:00 AM for the date 7 days out, so
@@ -10,10 +10,10 @@ through the hard-court priority list. If every court fails on the first
 pass it keeps retrying briefly in case the server opened a beat late.
 
 Usage:
-    python book_ids.py                    # real run, default partner
-    python book_ids.py --partner <key>    # real run, named partner instead
-    python book_ids.py --dry-run          # log what would be submitted, no POSTs sent
-    python book_ids.py --skip-weekday-check --dry-run   # test on a non-Wednesday
+    python book_tennisclubsoft.py                     # real run, default partner
+    python book_tennisclubsoft.py --partner <key>     # real run, named partner from partners_config.py
+    python book_tennisclubsoft.py --dry-run           # log what would be submitted, no POSTs sent
+    python book_tennisclubsoft.py --skip-weekday-check --dry-run   # test on a non-Wednesday
 """
 import argparse
 import csv
@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 import site_config
+import partners_config
 from login_session import login
 
 # Log to both file and stdout so Task Scheduler captures results
@@ -40,7 +41,7 @@ logging.basicConfig(
 )
 log = logging.info
 
-BASE_URL     = "<set in your local site_config.py>"
+BASE_URL     = site_config.BASE_URL
 RESERVE_URL  = f"{BASE_URL}/home/newView.do"
 TIMEZONE     = ZoneInfo("America/Montreal")
 
@@ -57,19 +58,14 @@ HARD_COURTS = [
     (9, 41), (10, 42), (11, 43), (12, 44), (13, 45),
 ]
 
-YOUR_MEMBER_ID = "<your_member_id>"
-YOUR_NAME      = "Your Name"
+YOUR_MEMBER_ID = partners_config.YOUR_MEMBER_ID
+YOUR_NAME      = partners_config.YOUR_NAME
 
-# Registered partners (member id + name + email for the calendar invite).
-# Add more here as they come up. Select which one to use for a given run
-# with --partner (defaults to DEFAULT_PARTNER below).
-PARTNERS = {
-    "default": {"member_id": "<member_id>", "name": "the default partner",
-                "email": "partner@example.com"},
-    "other": {"member_id": "<member_id_2>", "name": "the second partner",
-              "email": "partner2@example.com"},
-}
-DEFAULT_PARTNER = "default"
+# Registered partners (member id + name + email for the calendar invite),
+# loaded from the gitignored partners_config.py. Select which one to use
+# for a given run with --partner (defaults to DEFAULT_PARTNER below).
+PARTNERS = partners_config.PARTNERS
+DEFAULT_PARTNER = partners_config.DEFAULT_PARTNER
 
 RETRY_INTERVAL_SECS = 2
 RETRY_TOTAL_SECS    = 30   # short — this is a race, not a slow-poll wait
@@ -104,7 +100,7 @@ def log_booking_history(target_date, court_number, time_slot, status, notes):
 
 # ── Email notification ──────────────────────────────────────────────────────
 
-GMAIL_ADDRESS = "your-notification-email@example.com"
+GMAIL_ADDRESS = partners_config.GMAIL_ADDRESS
 
 def send_notification(subject, body, to_email=GMAIL_ADDRESS):
     import smtplib

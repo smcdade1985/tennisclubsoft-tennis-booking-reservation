@@ -1,11 +1,12 @@
 """
 Scripted login for RacquetClubSoft.
 
-Replaces the manual save_auth_ids.py capture for production runs: JSESSIONID
-idle-times-out server-side well before next week's 7:00 AM race, so a stored
-auth_ids.json can't be trusted on race day. This logs in fresh via a plain
-POST (the login form has no CSRF token — just userId + password) and returns
-an authenticated requests.Session ready to replay the reservation POST.
+Replaces the manual save_auth_tennisclubsoft.py capture for production runs:
+JSESSIONID idle-times-out server-side well before next week's 7:00 AM race,
+so a stored auth_tennisclubsoft.json can't be trusted on race day. This logs
+in fresh via a plain POST (the login form has no CSRF token — just userId +
+password) and returns an authenticated requests.Session ready to replay the
+reservation POST.
 
 Standalone test (does not save your password anywhere):
     python login_session.py
@@ -14,7 +15,9 @@ import sys
 import getpass
 import requests
 
-BASE_URL  = "<set in your local site_config.py>"
+import site_config
+
+BASE_URL  = site_config.BASE_URL
 LOGIN_URL = f"{BASE_URL}/home/login.do"
 CHECK_URL = f"{BASE_URL}/home/reportView.do?id=124&workflow=true"
 
@@ -33,11 +36,10 @@ def is_logged_in(session: requests.Session) -> bool:
 
 if __name__ == "__main__":
     try:
-        from site_config import LOGIN_USER_ID, LOGIN_PASSWORD
-        user_id, password = LOGIN_USER_ID, LOGIN_PASSWORD
+        user_id, password = site_config.LOGIN_USER_ID, site_config.LOGIN_PASSWORD
         print("Using credentials from site_config.py")
-    except ImportError:
-        print("site_config.py not found — enter credentials manually (not saved).")
+    except AttributeError:
+        print("Credentials not found in site_config.py — enter them manually (not saved).")
         user_id = input("Email: ")
         password = getpass.getpass("Password: ")
 

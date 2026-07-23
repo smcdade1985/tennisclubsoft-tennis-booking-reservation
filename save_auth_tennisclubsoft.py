@@ -3,19 +3,21 @@ One-time session capture for RacquetClubSoft.
 
 Opens a real browser to the club login page. Log in manually within the
 window; when the timer expires, your logged-in session (cookies) is saved to
-auth_ids.json so the recon and booking scripts can reuse it without storing
-your password anywhere.
+auth_tennisclubsoft.json so the recon and booking scripts can reuse it
+without storing your password anywhere.
 
 Mirrors the old Activity Messenger save_auth.py, just pointed at the new club.
 
-    python save_auth_ids.py
+    python save_auth_tennisclubsoft.py
 """
 import asyncio
 from playwright.async_api import async_playwright
 
-BASE_URL   = "<set in your local site_config.py>"
+import site_config
+
+BASE_URL   = site_config.BASE_URL
 LOGIN_URL  = f"{BASE_URL}/home/login.do"
-AUTH_FILE  = "auth_ids.json"
+AUTH_FILE  = "auth_tennisclubsoft.json"
 LOGIN_SECS = 180  # 3 minutes to log in manually
 
 

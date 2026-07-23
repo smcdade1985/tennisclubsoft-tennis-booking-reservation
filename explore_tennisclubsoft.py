@@ -1,12 +1,13 @@
 """
 Recon for RacquetClubSoft — reveals how court reservation actually works.
 
-Loads the saved session (auth_ids.json) and opens a real browser. While YOU
-click through the reservation flow manually, this script:
+Loads the saved session (auth_tennisclubsoft.json) and opens a real browser.
+While YOU click through the reservation flow manually, this script:
 
   1. Prints every meaningful network request (method + URL + POST body) live,
      so we can see the exact reservation endpoints and form fields.
-  2. Records a full HAR (ids_recon.har) with request/response bodies embedded.
+  2. Records a full HAR (tennisclubsoft_recon.har) with request/response
+     bodies embedded.
   3. Snapshots the current page (HTML + screenshot) every 20 seconds, so the
      reservation grid is captured whenever you're on it.
 
@@ -17,17 +18,20 @@ rather not book a real court during recon, just go as far as the confirmation
 screen and stop — but note we may then be missing the final submit payload.
 
 When the window ends (or you close the browser), send me:
-    ids_recon.har   +   the ids_snap_*.html for the reservation grid
+    tennisclubsoft_recon.har   +   the tennisclubsoft_snap_*.html for the reservation grid
 
-    python explore_ids.py
+    python explore_tennisclubsoft.py
 """
 import asyncio
 from urllib.parse import urlparse
 from playwright.async_api import async_playwright
 
-BASE_URL       = "<set in your local site_config.py>"
-AUTH_FILE      = "auth_ids.json"
-HAR_FILE       = "ids_recon.har"
+import site_config
+
+BASE_URL       = site_config.BASE_URL
+SITE_HOST      = urlparse(BASE_URL).netloc
+AUTH_FILE      = "auth_tennisclubsoft.json"
+HAR_FILE       = "tennisclubsoft_recon.har"
 WINDOW_SECS    = 300   # 5 minutes to click through the flow
 SNAPSHOT_EVERY = 20    # seconds between HTML/screenshot dumps
 
@@ -40,7 +44,7 @@ def on_request(req):
         return
     host = urlparse(req.url).netloc
     # Only care about the club's own domain
-    if "<your-club-domain>" not in host:
+    if host != SITE_HOST:
         return
     line = f"[REQ] {req.method:4}  {req.url}"
     print(line)
@@ -52,7 +56,7 @@ def on_request(req):
 
 def on_response(resp):
     # Surface status codes for .do endpoints (302 redirects matter a lot here)
-    if ".do" in resp.url and "<your-club-domain>" in resp.url:
+    if ".do" in resp.url and SITE_HOST in resp.url:
         print(f"[RES] {resp.status}  {resp.url}")
 
 
@@ -82,9 +86,9 @@ async def main():
         for i in range(1, snapshots + 1):
             await asyncio.sleep(SNAPSHOT_EVERY)
             try:
-                await page.screenshot(path=f"ids_snap_{i:02d}.png", full_page=True)
+                await page.screenshot(path=f"tennisclubsoft_snap_{i:02d}.png", full_page=True)
                 html = await page.content()
-                with open(f"ids_snap_{i:02d}.html", "w", encoding="utf-8") as f:
+                with open(f"tennisclubsoft_snap_{i:02d}.html", "w", encoding="utf-8") as f:
                     f.write(html)
                 print(f"  ...snapshot {i:02d} saved ({page.url})")
             except Exception as e:
@@ -93,7 +97,7 @@ async def main():
         print(f"\nWindow done. Writing {HAR_FILE}...")
         await context.close()   # flushes the HAR
         await browser.close()
-        print(f"Done. Send me {HAR_FILE} and the relevant ids_snap_*.html.")
+        print(f"Done. Send me {HAR_FILE} and the relevant tennisclubsoft_snap_*.html.")
 
 
 if __name__ == "__main__":
