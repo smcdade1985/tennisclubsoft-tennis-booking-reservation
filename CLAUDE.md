@@ -5,11 +5,16 @@ RacquetClubSoft platform. This is a fresh build for a new platform, but it
 reuses proven scaffolding from a prior bot (`~/tennis-booking`, which targeted
 a different site called Activity Messenger).
 
-> **PAUSED (2026-07-17):** off-season — no bookings needed until winter. The
-> Windows Task Scheduler job "TennisClubSoft Booking" is **disabled** (not
-> deleted, so its trigger config is preserved). Re-enable manually in late
-> fall with `Enable-ScheduledTask -TaskName "TennisClubSoft Booking"` when
-> booking resumes.
+> **ACTIVE (re-enabled for winter season, runs since 2026-11-04).** The
+> Task Scheduler job "TennisClubSoft Booking" fires Wednesdays at 06:59:59.
+>
+> **Email notifications:** Gmail SMTP app-password login fails ("Connection
+> unexpectedly closed" at AUTH) while ProtonVPN is connected — Google blocks
+> it from the VPN exit IP. `send_notification` falls back to the Gmail API
+> (HTTPS), which needs `token.json` to carry the `gmail.send` scope: run
+> `python setup_google_auth.py` once, then `python book_tennisclubsoft.py
+> --test-email`. Any non-verified outcome (all courts rejected, crash, login
+> failure, unconfirmable booking) sends a FAILED/UNCONFIRMED email.
 
 ## Goal
 
@@ -132,7 +137,17 @@ field):
 - `POST <BASE_URL>/home/newView.do` (see `site_config.py` for `BASE_URL`),
   `multipart/form-data`, no CSRF token — auth is cookie-only
   (`JSESSIONID` + org session cookie from `auth_tennisclubsoft.json`).
-- **Success**: HTTP `302` redirecting to `reportView.do?id=166&history=clear`.
+- **Success**: HTTP `302` redirecting to `reportView.do?id=166&history=clear`
+  — **necessary but NOT sufficient.** On 2026-11-11 (server swamped at 7:00,
+  ~58s responses) a 302 came back yet no booking existed, and the script
+  created a calendar event anyway. The booker now (a) requires the
+  `Location` to contain `reportView.do?id=166` and (b) verifies by re-fetching
+  that page ("My Booked Courts", rows are `<span class="cell">` inside
+  `div#table`) and comparing to a pre-race baseline (cell count grew, or
+  the Date/Time cell text — confirmed format `Monday November 16, 2026
+  21:30` via a real test booking on 2026-11-14 — newly appears). Calendar event + success
+  email fire only after verification; a false 302 just moves on to the next
+  court.
 - **Failure**: HTTP `200`, body contains
   `<h1 class="error" align="center">Error: The court is no longer available...`
   — this generic text fires for any rejection (slot taken, time-window

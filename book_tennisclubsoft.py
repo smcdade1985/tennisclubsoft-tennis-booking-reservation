@@ -27,7 +27,7 @@ import requests
 
 import site_config
 import partners_config
-from login_session import login
+from login_session import login, is_logged_in
 
 # Log to both file and stdout so Task Scheduler captures results
 logging.basicConfig(
@@ -43,6 +43,10 @@ log = logging.info
 
 BASE_URL     = site_config.BASE_URL
 RESERVE_URL  = f"{BASE_URL}/home/newView.do"
+# "My Booked Courts" — where a successful reservation POST redirects. Used to
+# verify a booking really exists before we announce it / create a calendar event.
+BOOKINGS_URL     = f"{BASE_URL}/home/reportView.do?id=166&history=clear"
+SUCCESS_REDIRECT = "reportView.do?id=166"
 TIMEZONE     = ZoneInfo("America/Montreal")
 
 DAYS_AHEAD          = 7
@@ -102,42 +106,76 @@ def log_booking_history(target_date, court_number, time_slot, status, notes):
 
 GMAIL_ADDRESS = partners_config.GMAIL_ADDRESS
 
-def send_notification(subject, body, to_email=GMAIL_ADDRESS):
+GOOGLE_TOKEN_FILE = "token.json"
+GMAIL_SEND_SCOPE  = "https://www.googleapis.com/auth/gmail.send"
+
+
+def load_google_creds():
+    """Loads token.json with whatever scopes it was granted, refreshing if needed."""
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+
+    creds = Credentials.from_authorized_user_file(GOOGLE_TOKEN_FILE)
+    if creds.expired and creds.refresh_token:
+        creds.refresh(Request())
+        with open(GOOGLE_TOKEN_FILE, "w") as f:
+            f.write(creds.to_json())
+    return creds
+
+
+def _send_via_smtp(msg):
     import smtplib
+    from email_config import GMAIL_APP_PASSWORD
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=30) as smtp:
+        smtp.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
+        smtp.send_message(msg)
+
+
+def _send_via_gmail_api(msg):
+    """HTTPS-based fallback: works even when Gmail refuses SMTP logins (e.g. from a VPN IP)."""
+    import base64
+    from googleapiclient.discovery import build
+
+    creds = load_google_creds()
+    if GMAIL_SEND_SCOPE not in (creds.scopes or []):
+        raise RuntimeError("token.json lacks the gmail.send scope -- run setup_google_auth.py once")
+    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
+    service.users().messages().send(userId="me", body={"raw": raw}).execute()
+
+
+def send_notification(subject, body, to_email=GMAIL_ADDRESS):
+    """Tries SMTP, then the Gmail API. Returns True if either one delivered."""
     from email.mime.text import MIMEText
-    try:
-        from email_config import GMAIL_APP_PASSWORD
-        msg = MIMEText(body, "plain", "utf-8")
-        msg["Subject"] = subject
-        msg["From"]    = GMAIL_ADDRESS
-        msg["To"]      = ", ".join(to_email) if isinstance(to_email, list) else to_email
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
-            smtp.login(GMAIL_ADDRESS, GMAIL_APP_PASSWORD)
-            smtp.send_message(msg)
-        log("  Email notification sent.")
-    except Exception as e:
-        log(f"  Email notification failed: {e}")
+    msg = MIMEText(body, "plain", "utf-8")
+    msg["Subject"] = subject
+    msg["From"]    = GMAIL_ADDRESS
+    msg["To"]      = ", ".join(to_email) if isinstance(to_email, list) else to_email
+    for name, sender in (("SMTP", _send_via_smtp), ("Gmail API", _send_via_gmail_api)):
+        try:
+            sender(msg)
+            log(f"  Email notification sent via {name}.")
+            return True
+        except Exception as e:
+            log(f"  Email via {name} failed: {e}")
+    log("  Email notification FAILED via every method.")
+    return False
 
 
 # ── Google Calendar ──────────────────────────────────────────────────────────
 
-CALENDAR_TOKEN_FILE = "token.json"
-CALENDAR_SCOPES     = ["https://www.googleapis.com/auth/calendar.events"]
 CALENDAR_TIMEZONE   = "America/Montreal"
 
 def create_calendar_event(target_date, court_number, player_name, player_email,
                            owner_name="Sean McDade"):
-    """Creates the event and invites player_email (sends them a calendar invite)."""
+    """Creates the event and invites player_email (sends them a calendar invite).
+
+    Only ever call this after verify_booking() has confirmed the reservation.
+    """
     try:
-        from google.oauth2.credentials import Credentials
-        from google.auth.transport.requests import Request
         from googleapiclient.discovery import build
 
-        creds = Credentials.from_authorized_user_file(CALENDAR_TOKEN_FILE, CALENDAR_SCOPES)
-        if creds.expired and creds.refresh_token:
-            creds.refresh(Request())
-            with open(CALENDAR_TOKEN_FILE, "w") as f:
-                f.write(creds.to_json())
+        creds = load_google_creds()
 
         summary = f"Tennis - Court #{court_number}"
         event = {
@@ -147,7 +185,7 @@ def create_calendar_event(target_date, court_number, player_name, player_email,
             "end":   {"dateTime": f"{target_date}T{BOOKING_END_LABEL}:00",   "timeZone": CALENDAR_TIMEZONE},
             "attendees": [{"email": player_email}],
         }
-        service = build("calendar", "v3", credentials=creds)
+        service = build("calendar", "v3", credentials=creds, cache_discovery=False)
         created = service.events().insert(calendarId="primary", body=event,
                                            sendUpdates="all").execute()
         log(f"  Calendar event created: {summary!r} on {target_date} "
@@ -225,10 +263,66 @@ def attempt_booking(session, court_item_id, court_number, target_date, partner_m
             f"for {target_date} {BOOKING_START_TIME}")
         return False
     resp = session.post(RESERVE_URL, files=files, allow_redirects=False)
-    if resp.status_code == 302:
+    location = resp.headers.get("Location", "")
+    if resp.status_code == 302 and SUCCESS_REDIRECT in location:
+        log(f"  Court #{court_number}: server returned success redirect ({location}).")
         return True
-    log(f"  Court #{court_number}: rejected (status {resp.status_code}).")
+    if resp.status_code == 302:
+        log(f"  Court #{court_number}: unexpected redirect to {location!r} -- treating as rejected.")
+    else:
+        log(f"  Court #{court_number}: rejected (status {resp.status_code}).")
     return False
+
+
+# ── Booking verification ─────────────────────────────────────────────────────
+
+class UnconfirmedBooking(Exception):
+    """Server claimed success but we couldn't load the bookings page to confirm it."""
+
+
+def fetch_bookings_page(session):
+    """HTML of 'My Booked Courts'. Raises if it can't be loaded or we're logged out."""
+    resp = session.get(BOOKINGS_URL, timeout=30)
+    resp.raise_for_status()
+    if "login.do" in resp.url or 'id="table"' not in resp.text:
+        raise RuntimeError(f"unexpected bookings page (url={resp.url})")
+    return resp.text
+
+
+def _date_variants(target_date):
+    """Strings identifying our booking's row. Confirmed format via a real test
+    booking (2026-11-14): the Date/Time cell reads 'Monday November 16, 2026 21:30'.
+    Date + start time, so a different booking on the same day can't match."""
+    d = date.fromisoformat(target_date)
+    return {
+        f"{d:%B} {d.day}, {d.year} {BOOKING_START_TIME}",   # the format the site uses
+        f"{d.isoformat()} {BOOKING_START_TIME}",            # fallback if the site changes
+    }
+
+
+def verify_booking(session, baseline_html, target_date):
+    """True if 'My Booked Courts' now shows a new booking for target_date.
+
+    Two independent signals (either is enough): the bookings table grew vs. the
+    pre-race baseline, or the target date newly appears on the page. Raises
+    UnconfirmedBooking if the page can't be fetched at all.
+    """
+    last_err = None
+    for _ in range(3):
+        try:
+            html = fetch_bookings_page(session)
+            break
+        except Exception as e:
+            last_err = e
+            time.sleep(2)
+    else:
+        raise UnconfirmedBooking(f"could not load My Booked Courts: {last_err}")
+
+    baseline = baseline_html or ""
+    grew = baseline_html is not None and html.count('class="cell"') > baseline.count('class="cell"')
+    new_date = any(v in html and v not in baseline for v in _date_variants(target_date))
+    log(f"  Verification: table grew={grew}, target date newly listed={new_date}.")
+    return grew or new_date
 
 
 def wait_until(target_dt):
@@ -240,14 +334,23 @@ def wait_until(target_dt):
         time.sleep(min(remaining, 0.5))
 
 
-def run_booking_round(session, target_date, partner_member_id, partner_name, dry_run):
-    """Try every hard court once, in priority order. Returns the booked court number, or None."""
+def run_booking_round(session, target_date, partner_member_id, partner_name, dry_run,
+                      baseline_html):
+    """Try every hard court once, in priority order.
+
+    Returns the court number only once the booking is verified on 'My Booked
+    Courts'; otherwise None. Propagates UnconfirmedBooking (stop -- retrying
+    other courts could double-book).
+    """
     for court_number, item_id in HARD_COURTS:
         log(f"Attempting court #{court_number} at {BOOKING_START_TIME} on {target_date}...")
         try:
             if attempt_booking(session, item_id, court_number, target_date, partner_member_id,
                                 partner_name, dry_run):
-                return court_number
+                if verify_booking(session, baseline_html, target_date):
+                    return court_number
+                log(f"  Court #{court_number}: success redirect but NO booking found on "
+                    f"My Booked Courts -- false success, moving on.")
         except requests.RequestException as e:
             log(f"  Request error on court #{court_number}: {e}")
     return None
@@ -261,7 +364,14 @@ def main():
                          help="Run even if today isn't Wednesday (for testing).")
     parser.add_argument("--partner", choices=sorted(PARTNERS), default=DEFAULT_PARTNER,
                          help=f"Which registered partner to add (default: {DEFAULT_PARTNER}).")
+    parser.add_argument("--test-email", action="store_true",
+                         help="Just send a test notification email and exit.")
     args = parser.parse_args()
+
+    if args.test_email:
+        ok = send_notification("Tennis booker: test email",
+                               "If you're reading this, booking notifications work.")
+        sys.exit(0 if ok else 1)
 
     partner_member_id = PARTNERS[args.partner]["member_id"]
     partner_name = PARTNERS[args.partner]["name"]
@@ -276,8 +386,41 @@ def main():
     log(f"Booking run starting for target date {target_date}, partner={partner_name}"
         f"{' [DRY RUN]' if args.dry_run else ''}.")
 
+    try:
+        run(args, target_date, partner_member_id, partner_name, partner_email)
+    except Exception as e:
+        # Anything unexpected (login failure, network down, bug) must still
+        # produce a failure email -- silence is the worst outcome here.
+        log(f"FAILURE: run crashed: {e!r}")
+        if not args.dry_run:
+            send_notification(
+                subject=f"Tennis booking FAILED: {target_date} (error)",
+                body=f"The booking run for {target_date} 8:00-9:30 PM crashed:\n\n{e!r}\n\n"
+                     f"No court was booked and no calendar event was created. "
+                     f"See booking.log for details.",
+            )
+            log_booking_history(target_date, None, BOOKING_START_TIME, "FAILURE", f"crash: {e!r}")
+        raise
+
+
+def run(args, target_date, partner_member_id, partner_name, partner_email):
     session = login(site_config.LOGIN_USER_ID, site_config.LOGIN_PASSWORD)
+    if not is_logged_in(session):
+        log("Login check failed -- retrying login once...")
+        session = login(site_config.LOGIN_USER_ID, site_config.LOGIN_PASSWORD)
+        if not is_logged_in(session):
+            raise RuntimeError("login failed (still redirected to login.do)")
     log("Logged in.")
+
+    # Snapshot 'My Booked Courts' before the race so we can tell a real new
+    # booking from a bogus success redirect afterwards.
+    try:
+        baseline_html = fetch_bookings_page(session)
+        log("Baseline bookings page captured.")
+    except Exception as e:
+        baseline_html = None
+        log(f"WARNING: could not capture baseline bookings page ({e}); "
+            f"verification will rely on the date check only.")
 
     if not args.dry_run:
         target_open = datetime.now(TIMEZONE).replace(hour=7, minute=0, second=0, microsecond=0)
@@ -289,17 +432,28 @@ def main():
     deadline = time.monotonic() + RETRY_TOTAL_SECS
     booked_court = None
     round_num = 0
-    while True:
-        round_num += 1
-        log(f"--- Round {round_num} ---")
-        booked_court = run_booking_round(session, target_date, partner_member_id, partner_name,
-                                          args.dry_run)
-        if booked_court or args.dry_run:
-            break
-        if time.monotonic() >= deadline:
-            log(f"Retry window exhausted ({RETRY_TOTAL_SECS}s) -- giving up.")
-            break
-        time.sleep(RETRY_INTERVAL_SECS)
+    try:
+        while True:
+            round_num += 1
+            log(f"--- Round {round_num} ---")
+            booked_court = run_booking_round(session, target_date, partner_member_id,
+                                              partner_name, args.dry_run, baseline_html)
+            if booked_court or args.dry_run:
+                break
+            if time.monotonic() >= deadline:
+                log(f"Retry window exhausted ({RETRY_TOTAL_SECS}s) -- giving up.")
+                break
+            time.sleep(RETRY_INTERVAL_SECS)
+    except UnconfirmedBooking as e:
+        log(f"UNCONFIRMED: server reported success but verification failed: {e}")
+        send_notification(
+            subject=f"Tennis booking UNCONFIRMED: {target_date} -- check manually",
+            body=f"The server accepted a booking for {target_date} 8:00-9:30 PM, but the "
+                 f"script could not load 'My Booked Courts' to confirm it ({e}).\n\n"
+                 f"Please check the club site manually. No calendar event was created.",
+        )
+        log_booking_history(target_date, None, BOOKING_START_TIME, "UNCONFIRMED", str(e))
+        return
 
     if args.dry_run:
         log("Dry run complete -- no reservation was actually made.")
