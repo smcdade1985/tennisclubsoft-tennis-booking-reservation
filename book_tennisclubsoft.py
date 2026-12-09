@@ -82,6 +82,13 @@ LOGIN_ATTEMPTS      = 3
 PRE_FIRE_CHECK_SECS    = 10
 PRE_FIRE_CHECK_TIMEOUT = 5
 
+# After the server accepts a court but the booking isn't on 'My Booked Courts'
+# yet, keep rechecking that page this long before trying the next court: a
+# swamped server can commit the booking a few seconds later, and moving on
+# too early risks a second court for the same evening.
+RECHECK_TOTAL_SECS    = 8
+RECHECK_INTERVAL_SECS = 2
+
 HISTORY_FILE   = "booking_history.csv"
 HISTORY_FIELDS = ["date_run", "target_date", "court_number", "time_slot", "status", "notes"]
 
@@ -278,7 +285,14 @@ def attempt_booking(session, court_item_id, court_number, target_date, partner_m
         log(f"  [dry-run] would POST court #{court_number} (item={court_item_id}) "
             f"for {target_date} {BOOKING_START_TIME}")
         return False
-    resp = session.post(RESERVE_URL, files=files, allow_redirects=False, timeout=90)
+    try:
+        resp = session.post(RESERVE_URL, files=files, allow_redirects=False, timeout=90)
+    except requests.Timeout:
+        # The server may still commit this booking after we stop waiting, so a
+        # timeout is "unknown", not "rejected" -- the caller verifies on My
+        # Booked Courts before moving on to another court.
+        log(f"  Court #{court_number}: POST timed out -- checking whether it went through.")
+        return True
     location = resp.headers.get("Location", "")
     if resp.status_code == 302 and SUCCESS_REDIRECT in location:
         log(f"  Court #{court_number}: server returned success redirect ({location}).")
@@ -367,6 +381,18 @@ def fresh_session():
     raise RuntimeError(f"login failed after {LOGIN_ATTEMPTS} attempts: {last_err}")
 
 
+def recheck_booking(session, baseline_html, target_date, court_number):
+    """Poll 'My Booked Courts' for up to RECHECK_TOTAL_SECS after an accepted
+    POST whose booking didn't show up on the first look."""
+    deadline = time.monotonic() + RECHECK_TOTAL_SECS
+    while time.monotonic() < deadline:
+        time.sleep(RECHECK_INTERVAL_SECS)
+        log(f"  Court #{court_number}: rechecking My Booked Courts...")
+        if verify_booking(session, baseline_html, target_date):
+            return True
+    return False
+
+
 def run_booking_round(state, target_date, partner_member_id, partner_name, dry_run,
                       baseline_html, deadline):
     """Try every hard court once, in priority order.
@@ -378,18 +404,42 @@ def run_booking_round(state, target_date, partner_member_id, partner_name, dry_r
     Returns the court number only once the booking is verified on 'My Booked
     Courts'; otherwise None. Propagates UnconfirmedBooking (stop -- retrying
     other courts could double-book).
+
+    `state["accepted_unverified"]` lists courts the server accepted that never
+    showed up (kept across rounds). While it's non-empty, 'My Booked Courts'
+    is checked before every further POST, and the run stops as soon as a
+    booking for the target date appears -- so a late-committing booking can't
+    be followed by a second one.
     """
+    pending = state.setdefault("accepted_unverified", [])
     i = 0
     while i < len(HARD_COURTS):
         court_number, item_id = HARD_COURTS[i]
-        log(f"Attempting court #{court_number} at {BOOKING_START_TIME} on {target_date}...")
+        # Enforce the retry window before every court, not only between rounds:
+        # at ~60s per response one round of 13 courts would run 10+ minutes.
+        if not dry_run and time.monotonic() >= deadline:
+            log(f"  Retry window exhausted before court #{court_number} -- stopping.")
+            return None
         try:
+            if pending and not dry_run:
+                if verify_booking(state["session"], baseline_html, target_date):
+                    log(f"  A booking for {target_date} appeared late (court(s) {pending} "
+                        f"were accepted earlier) -- stopping before court #{court_number} "
+                        f"to avoid a double booking.")
+                    return pending[-1]
+            log(f"Attempting court #{court_number} at {BOOKING_START_TIME} on {target_date}...")
             if attempt_booking(state["session"], item_id, court_number, target_date,
                                 partner_member_id, partner_name, dry_run):
                 if verify_booking(state["session"], baseline_html, target_date):
                     return court_number
-                log(f"  Court #{court_number}: success redirect but NO booking found on "
-                    f"My Booked Courts -- false success, moving on.")
+                log(f"  Court #{court_number}: success redirect/timeout but booking not listed yet -- "
+                    f"rechecking for up to {RECHECK_TOTAL_SECS}s before moving on.")
+                if recheck_booking(state["session"], baseline_html, target_date, court_number):
+                    log(f"  Court #{court_number}: booking appeared on recheck.")
+                    return court_number
+                log(f"  Court #{court_number}: still NOT on My Booked Courts after recheck -- "
+                    f"moving on (will keep watching for it).")
+                pending.append(court_number)
         except SessionBroken:
             state["session_errors"] += 1
             if time.monotonic() >= deadline:
@@ -516,7 +566,7 @@ def run(args, target_date, partner_member_id, partner_name, partner_email):
         log("Firing.")
 
     deadline = time.monotonic() + RETRY_TOTAL_SECS
-    state = {"session": session, "session_errors": 0}
+    state = {"session": session, "session_errors": 0, "accepted_unverified": []}
     booked_court = None
     round_num = 0
     try:
@@ -532,6 +582,15 @@ def run(args, target_date, partner_member_id, partner_name, partner_email):
                 log(f"Retry window exhausted ({RETRY_TOTAL_SECS}s) -- giving up.")
                 break
             time.sleep(RETRY_INTERVAL_SECS)
+        pending = state["accepted_unverified"]
+        if not booked_court and pending:
+            # Last look: an accepted court may have committed late.
+            if verify_booking(state["session"], baseline_html, target_date):
+                booked_court = pending[-1]
+            else:
+                raise UnconfirmedBooking(
+                    f"server accepted court(s) {pending} but no booking ever appeared "
+                    f"on My Booked Courts")
     except UnconfirmedBooking as e:
         log(f"UNCONFIRMED: server reported success but verification failed: {e}")
         send_notification(
