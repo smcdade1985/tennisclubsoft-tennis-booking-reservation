@@ -6,7 +6,10 @@ reuses proven scaffolding from a prior bot (`~/tennis-booking`, which targeted
 a different site called Activity Messenger).
 
 > **ACTIVE (re-enabled for winter season, runs since 2026-11-04).** The
-> Task Scheduler job "TennisClubSoft Booking" fires Wednesdays at 06:59:59.
+> Task Scheduler job "TennisClubSoft Booking" fires Wednesdays at 06:58:00 (moved from 06:59:50 on 2026-12-08 after a slow
+> login on 2026-12-02 ate the race window). The script logs in early,
+> re-checks the session ~10s before 7:00, and re-logs in on any
+> `error.do` redirect (a dead session, not a taken court).
 >
 > **Email notifications:** Gmail SMTP app-password login fails ("Connection
 > unexpectedly closed" at AUTH) while ProtonVPN is connected — Google blocks
@@ -74,7 +77,7 @@ real target date/partner.
 run (login → POST → success → email → calendar → CSV) booked **Court #1,
 2026-07-14, 8:00-9:30 PM, default partner** — user cancels this manually
 since the script has no cancellation feature. Windows Task Scheduler job
-"TennisClubSoft Booking" is registered (Wednesdays, 6:59:50 AM, Interactive
+"TennisClubSoft Booking" is registered (Wednesdays, 06:58:00 AM, Interactive
 logon — machine never sleeps so this is fine); next real scheduled run is
 Wednesday 2026-07-08, targeting 2026-07-15.
 
@@ -228,4 +231,4 @@ Must be rebuilt for RacquetClubSoft (site-specific):
   snapshots. Never commit these — the HAR and auth file contain live login
   cookies, and `partners_config.py` contains your and your partners' names,
   member IDs, and personal emails.
-- Scheduled runs will use Windows Task Scheduler at ~06:59:50, **Wednesdays only**.
+- Scheduled runs will use Windows Task Scheduler at 06:58:00, **Wednesdays only**.

@@ -61,7 +61,7 @@ python book_tennisclubsoft.py --skip-weekday-check --dry-run   # test on a non-W
 ```
 
 Scheduled runs use Windows Task Scheduler ("TennisClubSoft Booking"), firing
-at ~06:59:50 every Wednesday.
+at 06:58:00 every Wednesday.
 
 ## Files
 

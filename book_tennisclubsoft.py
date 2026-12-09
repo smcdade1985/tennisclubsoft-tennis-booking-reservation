@@ -3,11 +3,12 @@ Books a hard court on a tennis club's RacquetClubSoft platform for
 8:00-9:30 PM the following Wednesday, adding a second player from the
 PARTNERS roster defined in the gitignored partners_config.py.
 
-Run via Windows Task Scheduler at ~06:59:50, Wednesdays only. The
+Run via Windows Task Scheduler at 06:58:00, Wednesdays only. The
 reservation window opens at exactly 7:00:00 AM for the date 7 days out, so
-this script pre-warms a login, waits precisely for 7:00:00, then fires
-through the hard-court priority list. If every court fails on the first
-pass it keeps retrying briefly in case the server opened a beat late.
+this script pre-warms a login, re-checks the session ~10s before 7:00:00,
+then fires through the hard-court priority list. If the server bounces a
+request to error.do/login.do it logs in again and retries the same court.
+If every court fails it keeps retrying for up to RETRY_TOTAL_SECS.
 
 Usage:
     python book_tennisclubsoft.py                     # real run, default partner
@@ -72,17 +73,14 @@ PARTNERS = partners_config.PARTNERS
 DEFAULT_PARTNER = partners_config.DEFAULT_PARTNER
 
 RETRY_INTERVAL_SECS = 2
-RETRY_TOTAL_SECS    = 30   # no NEW round (back to court #1) starts after this
-# Hard cap on the whole race, checked before every single court attempt. On a
-# swamped morning (2026-11-11: ~58s per response) one round of 13 courts could
-# otherwise run 10+ minutes. Worst-case overrun is one POST timeout + verify.
-RACE_TIME_LIMIT_SECS = 180
-
-# (connect, read) timeouts in seconds. The reservation POST gets a long read
-# timeout on purpose: the server has taken ~58s to answer at 7:00, and cutting
-# it off early doesn't cancel the booking server-side (see attempt_booking).
-POST_TIMEOUT = (5, 75)
-PAGE_TIMEOUT = (5, 20)
+# Long enough to survive a re-login: on busy mornings a single login has
+# taken 45-75s (2026-11-18, 2026-12-02).
+RETRY_TOTAL_SECS    = 180
+LOGIN_ATTEMPTS      = 3
+# Seconds before 7:00:00 to re-check the session is still good, and the most
+# that check may take -- it must never push the first POST past 7:00:00.
+PRE_FIRE_CHECK_SECS    = 10
+PRE_FIRE_CHECK_TIMEOUT = 5
 
 HISTORY_FILE   = "booking_history.csv"
 HISTORY_FIELDS = ["date_run", "target_date", "court_number", "time_slot", "status", "notes"]
@@ -265,6 +263,14 @@ def build_form(court_item_id, court_number, target_date, partner_member_id, part
     return files
 
 
+class SessionBroken(Exception):
+    """The server bounced us to error.do / login.do: the session is dead, not the court."""
+
+
+def is_session_error_url(url):
+    return "error.do" in url or "login.do" in url
+
+
 def attempt_booking(session, court_item_id, court_number, target_date, partner_member_id,
                      partner_name, dry_run):
     files = build_form(court_item_id, court_number, target_date, partner_member_id, partner_name)
@@ -273,18 +279,20 @@ def attempt_booking(session, court_item_id, court_number, target_date, partner_m
             f"for {target_date} {BOOKING_START_TIME}")
         return False
     try:
-        resp = session.post(RESERVE_URL, files=files, allow_redirects=False,
-                            timeout=POST_TIMEOUT)
+        resp = session.post(RESERVE_URL, files=files, allow_redirects=False, timeout=90)
     except requests.Timeout:
         # The server may still commit this booking after we stop waiting, so a
-        # timeout is "unknown", not "rejected" -- the caller verifies before
-        # moving on to another court.
+        # timeout is "unknown", not "rejected" -- the caller verifies on My
+        # Booked Courts before moving on to another court.
         log(f"  Court #{court_number}: POST timed out -- checking whether it went through.")
         return True
     location = resp.headers.get("Location", "")
     if resp.status_code == 302 and SUCCESS_REDIRECT in location:
         log(f"  Court #{court_number}: server returned success redirect ({location}).")
         return True
+    if resp.status_code == 302 and is_session_error_url(location):
+        log(f"  Court #{court_number}: redirected to {location!r} -- session looks broken.")
+        raise SessionBroken(location)
     if resp.status_code == 302:
         log(f"  Court #{court_number}: unexpected redirect to {location!r} -- treating as rejected.")
     else:
@@ -300,9 +308,9 @@ class UnconfirmedBooking(Exception):
 
 def fetch_bookings_page(session):
     """HTML of 'My Booked Courts'. Raises if it can't be loaded or we're logged out."""
-    resp = session.get(BOOKINGS_URL, timeout=PAGE_TIMEOUT)
+    resp = session.get(BOOKINGS_URL, timeout=90)
     resp.raise_for_status()
-    if "login.do" in resp.url or 'id="table"' not in resp.text:
+    if is_session_error_url(resp.url) or 'id="table"' not in resp.text:
         raise RuntimeError(f"unexpected bookings page (url={resp.url})")
     return resp.text
 
@@ -352,32 +360,64 @@ def wait_until(target_dt):
         time.sleep(min(remaining, 0.5))
 
 
-class RaceTimeLimit(Exception):
-    """The overall race time limit passed before every court could be tried."""
+def fresh_session():
+    """Log in and confirm the session works, retrying a few times. Raises on failure."""
+    last_err = "still redirected to login.do/error.do"
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        try:
+            session = login(site_config.LOGIN_USER_ID, site_config.LOGIN_PASSWORD)
+            if is_logged_in(session):
+                return session
+        except requests.RequestException as e:
+            last_err = repr(e)
+        log(f"  Login attempt {attempt}/{LOGIN_ATTEMPTS} failed ({last_err}).")
+    raise RuntimeError(f"login failed after {LOGIN_ATTEMPTS} attempts: {last_err}")
 
 
-def run_booking_round(session, target_date, partner_member_id, partner_name, dry_run,
-                      baseline_html, race_deadline):
+def run_booking_round(state, target_date, partner_member_id, partner_name, dry_run,
+                      baseline_html, deadline):
     """Try every hard court once, in priority order.
+
+    `state["session"]` is replaced with a fresh login whenever the server
+    bounces us to error.do/login.do, and the same court is retried -- a
+    broken session says nothing about whether the court is free.
 
     Returns the court number only once the booking is verified on 'My Booked
     Courts'; otherwise None. Propagates UnconfirmedBooking (stop -- retrying
-    other courts could double-book). Raises RaceTimeLimit if race_deadline
-    (time.monotonic()) passes before the next court is attempted.
+    other courts could double-book).
     """
-    for court_number, item_id in HARD_COURTS:
-        if not dry_run and time.monotonic() >= race_deadline:
-            raise RaceTimeLimit(f"stopped before court #{court_number}")
+    i = 0
+    while i < len(HARD_COURTS):
+        court_number, item_id = HARD_COURTS[i]
+        # Enforce the retry window before every court, not only between rounds:
+        # at ~60s per response one round of 13 courts would run 10+ minutes.
+        if not dry_run and time.monotonic() >= deadline:
+            log(f"  Retry window exhausted before court #{court_number} -- stopping.")
+            return None
         log(f"Attempting court #{court_number} at {BOOKING_START_TIME} on {target_date}...")
         try:
-            if attempt_booking(session, item_id, court_number, target_date, partner_member_id,
-                                partner_name, dry_run):
-                if verify_booking(session, baseline_html, target_date):
+            if attempt_booking(state["session"], item_id, court_number, target_date,
+                                partner_member_id, partner_name, dry_run):
+                if verify_booking(state["session"], baseline_html, target_date):
                     return court_number
                 log(f"  Court #{court_number}: NO booking found on My Booked Courts "
                     f"after a success redirect or timeout -- moving on.")
+        except SessionBroken:
+            state["session_errors"] += 1
+            if time.monotonic() >= deadline:
+                log("  Session broken and retry window exhausted -- not re-logging in.")
+                return None
+            log("  Re-logging in, then retrying the same court...")
+            try:
+                state["session"] = fresh_session()
+                log("  Re-login OK.")
+            except RuntimeError as e:
+                log(f"  Re-login failed: {e}")
+                return None
+            continue  # same court, new session
         except requests.RequestException as e:
             log(f"  Request error on court #{court_number}: {e}")
+        i += 1
     return None
 
 
@@ -429,51 +469,81 @@ def main():
 
 
 def run(args, target_date, partner_member_id, partner_name, partner_email):
-    session = login(site_config.LOGIN_USER_ID, site_config.LOGIN_PASSWORD)
-    if not is_logged_in(session):
-        log("Login check failed -- retrying login once...")
-        session = login(site_config.LOGIN_USER_ID, site_config.LOGIN_PASSWORD)
-        if not is_logged_in(session):
-            raise RuntimeError("login failed (still redirected to login.do)")
+    session = fresh_session()
     log("Logged in.")
 
     # Snapshot 'My Booked Courts' before the race so we can tell a real new
-    # booking from a bogus success redirect afterwards.
-    try:
-        baseline_html = fetch_bookings_page(session)
-        log("Baseline bookings page captured.")
-    except Exception as e:
-        baseline_html = None
-        log(f"WARNING: could not capture baseline bookings page ({e}); "
-            f"verification will rely on the date check only.")
+    # booking from a bogus success redirect afterwards. A failure here is the
+    # earliest sign of a broken session (2026-12-02), so log in again and retry.
+    baseline_html = None
+    for attempt in range(1, LOGIN_ATTEMPTS + 1):
+        try:
+            baseline_html = fetch_bookings_page(session)
+            log("Baseline bookings page captured.")
+            break
+        except Exception as e:
+            log(f"WARNING: could not capture baseline bookings page ({e}) "
+                f"[attempt {attempt}/{LOGIN_ATTEMPTS}].")
+            if attempt < LOGIN_ATTEMPTS:
+                log("  Re-logging in before the race...")
+                try:
+                    session = fresh_session()
+                except RuntimeError as login_err:
+                    log(f"  Re-login failed: {login_err}")
+    else:
+        log("WARNING: no baseline; verification will rely on the date check only.")
 
     if not args.dry_run:
         target_open = datetime.now(TIMEZONE).replace(hour=7, minute=0, second=0, microsecond=0)
         if datetime.now(TIMEZONE) < target_open:
-            log(f"Waiting until {target_open.time()} to fire...")
-            wait_until(target_open)
+            # Re-check the session shortly before 7:00 so a stale/broken one is
+            # replaced before the race rather than discovered during it.
+            check_at = target_open - timedelta(seconds=PRE_FIRE_CHECK_SECS)
+            if datetime.now(TIMEZONE) < check_at:
+                log(f"Waiting until {check_at.time()} for pre-race session check...")
+                wait_until(check_at)
+                # A slow/erroring check proves nothing, so skip it and fire on the
+                # current session (error.do handling covers a dead one mid-race).
+                # Only a definite "logged out" answer is worth a re-login now.
+                try:
+                    ok = is_logged_in(session, timeout=PRE_FIRE_CHECK_TIMEOUT)
+                except requests.RequestException as e:
+                    log(f"  Pre-race session check gave no answer within "
+                        f"{PRE_FIRE_CHECK_TIMEOUT}s ({type(e).__name__}) -- skipping it.")
+                    ok = None
+                if ok is None:
+                    pass
+                elif ok:
+                    log("Pre-race session check OK.")
+                else:
+                    log("Pre-race session check FAILED -- re-logging in.")
+                    try:
+                        session = fresh_session()
+                        log("  Re-login OK.")
+                    except RuntimeError as e:
+                        log(f"  Re-login failed ({e}); firing with the old session anyway.")
+            if datetime.now(TIMEZONE) < target_open:
+                log(f"Waiting until {target_open.time()} to fire...")
+                wait_until(target_open)
         log("Firing.")
 
-    fired_at = time.monotonic()
-    deadline = fired_at + RETRY_TOTAL_SECS
-    race_deadline = fired_at + RACE_TIME_LIMIT_SECS
+    deadline = time.monotonic() + RETRY_TOTAL_SECS
+    state = {"session": session, "session_errors": 0}
     booked_court = None
     round_num = 0
     try:
         while True:
             round_num += 1
             log(f"--- Round {round_num} ---")
-            booked_court = run_booking_round(session, target_date, partner_member_id,
+            booked_court = run_booking_round(state, target_date, partner_member_id,
                                               partner_name, args.dry_run, baseline_html,
-                                              race_deadline)
+                                              deadline)
             if booked_court or args.dry_run:
                 break
             if time.monotonic() >= deadline:
                 log(f"Retry window exhausted ({RETRY_TOTAL_SECS}s) -- giving up.")
                 break
             time.sleep(RETRY_INTERVAL_SECS)
-    except RaceTimeLimit as e:
-        log(f"Race time limit ({RACE_TIME_LIMIT_SECS}s) reached -- {e}, giving up.")
     except UnconfirmedBooking as e:
         log(f"UNCONFIRMED: server reported success but verification failed: {e}")
         send_notification(
@@ -500,15 +570,41 @@ def run(args, target_date, partner_member_id, partner_name, partner_email):
         log_booking_history(target_date, booked_court, BOOKING_START_TIME, "SUCCESS",
                              f"partner={partner_name}")
     else:
-        elapsed = time.monotonic() - fired_at
-        log(f"FAILURE: no court booked after {round_num} round(s), {elapsed:.0f}s.")
+        if state["session_errors"]:
+            # A POST bounced to error.do might still have been processed, so
+            # look once more before declaring failure.
+            log(f"{state['session_errors']} session error(s) during the race -- "
+                f"checking My Booked Courts before giving up...")
+            try:
+                found = verify_booking(state["session"], baseline_html, target_date)
+            except UnconfirmedBooking as e:
+                log(f"  Final check could not load the page: {e}")
+                found = False
+            if found:
+                log("UNCONFIRMED: a booking for the target date appears on My Booked Courts, "
+                    "but no attempt got a success redirect, so the court is unknown.")
+                send_notification(
+                    subject=f"Tennis booking UNCONFIRMED: {target_date} -- check manually",
+                    body=f"Every attempt for {target_date} 8:00-9:30 PM got a session error, "
+                         f"but a booking for that date now shows on 'My Booked Courts'. "
+                         f"Please check the club site to see which court. "
+                         f"No calendar event was created.",
+                )
+                log_booking_history(target_date, None, BOOKING_START_TIME, "UNCONFIRMED",
+                                     "booking listed after session errors; court unknown")
+                return
+        errors = state["session_errors"]
+        error_note = f" ({errors} session errors -- see booking.log)" if errors else ""
+        log("FAILURE: no court available after all retries.")
         send_notification(
             subject=f"Tennis booking FAILED: {target_date}",
             body=f"Could not book any hard court for {target_date} 8:00-9:30 PM "
-                 f"({round_num} round(s) over {elapsed:.0f}s; the race stops after "
-                 f"{RACE_TIME_LIMIT_SECS}s). See booking.log for details.",
+                 f"after {RETRY_TOTAL_SECS}s of retries{error_note}.",
         )
-        log_booking_history(target_date, None, BOOKING_START_TIME, "FAILURE", "no court available")
+        notes = "no court available"
+        if errors:
+            notes += f"; {errors} session errors"
+        log_booking_history(target_date, None, BOOKING_START_TIME, "FAILURE", notes)
 
 
 if __name__ == "__main__":
