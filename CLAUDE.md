@@ -81,11 +81,17 @@ since the script has no cancellation feature. Windows Task Scheduler job
 logon — machine never sleeps so this is fine); next real scheduled run is
 Wednesday 2026-07-08, targeting 2026-07-15.
 
-**Next step:** none blocking — the booker works end-to-end. Still unverified:
-the exact behavior right at a real 7:00:00 AM boundary (recon and the live
-test above both ran well after the window had already opened, not at the
-opening instant), and whether the retry-loop/timing logic holds up under
-real race conditions against other members.
+**Real 7:00 AM races (winter 2026):** Nov 4, 11, 18 and 25 all booked
+successfully at the opening. Lessons from them:
+- The server is swamped at 7:00 — single requests (login included) have
+  taken 45-75s (Nov 18, Dec 2), and Nov 11 returned a false success
+  redirect (hence booking verification, see "Reservation endpoint").
+- Dec 2 failed: login finished at 07:00:41 but left a session the server
+  rejected; every request redirected to `error.do`, and the old code treated
+  each as a taken court. Fixed 2026-12-08 (commit 2010739): earlier start
+  (06:58), `error.do` = broken session → re-login and retry the same court,
+  pre-race session check at 06:59:50 capped at 5s, retry window 30s → 180s.
+  Dec 9 is the first race with this fix — still unproven in a real race.
 
 - **Court eligibility for Bronze tier** (from the club's published chart):
   eligible windows are Mon-Fri 6:00-9:00 AM and 8:00-11:00 PM, apparently
@@ -156,6 +162,12 @@ field):
   — this generic text fires for any rejection (slot taken, time-window
   violation, etc.), so don't rely on it to distinguish failure causes; use
   the status code for pass/fail.
+- **Broken session**: HTTP `302` to `.../home/../home/error.do` (or to
+  `login.do`). Says nothing about the court — the session is dead. The
+  booker raises `SessionBroken`, logs in again, and retries the same court.
+  Because such a POST *might* still have been processed, a run that saw
+  session errors and booked nothing re-checks "My Booked Courts" before
+  reporting failure, and sends UNCONFIRMED if the target date shows up.
 - **Partner lookup** (one-time, not needed at race time — member IDs are
   stable): `GET <BASE_URL>/getFile?id=1494&type=text&source=report&program=tennis&searchStr=<query>`
   returns JSON like `[{"label":"<Full Name>","value":"<member_id>"}, ...]`.
@@ -207,7 +219,11 @@ before the race works cleanly. Confirmed working 2026-07-07.
   `site_config.example.py` and fill in real values — never paste real
   credentials into chat/tickets/etc.).
 - `login_session.py` exposes `login(user_id, password) -> requests.Session`
-  and `is_logged_in(session) -> bool`. Run it standalone
+  and `is_logged_in(session, timeout=90) -> bool`. `is_logged_in` returns
+  False if the check page lands on `login.do` **or** `error.do` (a login can
+  "succeed" under load yet leave a session that only gets `error.do` —
+  2026-12-02). All requests carry a 90s timeout; the booker's pre-race
+  check passes `timeout=5`. Run it standalone
   (`python login_session.py`) to sanity-check credentials still work.
 
 ## What ports over from the old bot (`~/tennis-booking`)
