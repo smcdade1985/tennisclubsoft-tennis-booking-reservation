@@ -22,16 +22,25 @@ LOGIN_URL = f"{BASE_URL}/home/login.do"
 CHECK_URL = f"{BASE_URL}/home/reportView.do?id=124&workflow=true"
 
 
+REQUEST_TIMEOUT = 90  # seconds; the server can take ~60s per request at 7:00 AM
+
+
 def login(user_id: str, password: str) -> requests.Session:
     session = requests.Session()
-    session.get(LOGIN_URL)  # picks up the pre-auth JSESSIONID
-    session.post(LOGIN_URL, data={"userId": user_id, "password": password})
+    session.get(LOGIN_URL, timeout=REQUEST_TIMEOUT)  # picks up the pre-auth JSESSIONID
+    session.post(LOGIN_URL, data={"userId": user_id, "password": password},
+                 timeout=REQUEST_TIMEOUT)
     return session
 
 
-def is_logged_in(session: requests.Session) -> bool:
-    resp = session.get(CHECK_URL, allow_redirects=True)
-    return "login.do" not in resp.url
+def is_logged_in(session: requests.Session, timeout: float = REQUEST_TIMEOUT) -> bool:
+    """True only if an authenticated page loads normally.
+
+    Redirects to error.do count as logged out too: on 2026-12-02 a login
+    under heavy load "succeeded" but every later request went to error.do.
+    """
+    resp = session.get(CHECK_URL, allow_redirects=True, timeout=timeout)
+    return "login.do" not in resp.url and "error.do" not in resp.url
 
 
 if __name__ == "__main__":
