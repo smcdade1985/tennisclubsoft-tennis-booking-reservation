@@ -72,7 +72,17 @@ PARTNERS = partners_config.PARTNERS
 DEFAULT_PARTNER = partners_config.DEFAULT_PARTNER
 
 RETRY_INTERVAL_SECS = 2
-RETRY_TOTAL_SECS    = 30   # short — this is a race, not a slow-poll wait
+RETRY_TOTAL_SECS    = 30   # no NEW round (back to court #1) starts after this
+# Hard cap on the whole race, checked before every single court attempt. On a
+# swamped morning (2026-11-11: ~58s per response) one round of 13 courts could
+# otherwise run 10+ minutes. Worst-case overrun is one POST timeout + verify.
+RACE_TIME_LIMIT_SECS = 180
+
+# (connect, read) timeouts in seconds. The reservation POST gets a long read
+# timeout on purpose: the server has taken ~58s to answer at 7:00, and cutting
+# it off early doesn't cancel the booking server-side (see attempt_booking).
+POST_TIMEOUT = (5, 75)
+PAGE_TIMEOUT = (5, 20)
 
 HISTORY_FILE   = "booking_history.csv"
 HISTORY_FIELDS = ["date_run", "target_date", "court_number", "time_slot", "status", "notes"]
@@ -262,7 +272,15 @@ def attempt_booking(session, court_item_id, court_number, target_date, partner_m
         log(f"  [dry-run] would POST court #{court_number} (item={court_item_id}) "
             f"for {target_date} {BOOKING_START_TIME}")
         return False
-    resp = session.post(RESERVE_URL, files=files, allow_redirects=False)
+    try:
+        resp = session.post(RESERVE_URL, files=files, allow_redirects=False,
+                            timeout=POST_TIMEOUT)
+    except requests.Timeout:
+        # The server may still commit this booking after we stop waiting, so a
+        # timeout is "unknown", not "rejected" -- the caller verifies before
+        # moving on to another court.
+        log(f"  Court #{court_number}: POST timed out -- checking whether it went through.")
+        return True
     location = resp.headers.get("Location", "")
     if resp.status_code == 302 and SUCCESS_REDIRECT in location:
         log(f"  Court #{court_number}: server returned success redirect ({location}).")
@@ -282,7 +300,7 @@ class UnconfirmedBooking(Exception):
 
 def fetch_bookings_page(session):
     """HTML of 'My Booked Courts'. Raises if it can't be loaded or we're logged out."""
-    resp = session.get(BOOKINGS_URL, timeout=30)
+    resp = session.get(BOOKINGS_URL, timeout=PAGE_TIMEOUT)
     resp.raise_for_status()
     if "login.do" in resp.url or 'id="table"' not in resp.text:
         raise RuntimeError(f"unexpected bookings page (url={resp.url})")
@@ -334,23 +352,30 @@ def wait_until(target_dt):
         time.sleep(min(remaining, 0.5))
 
 
+class RaceTimeLimit(Exception):
+    """The overall race time limit passed before every court could be tried."""
+
+
 def run_booking_round(session, target_date, partner_member_id, partner_name, dry_run,
-                      baseline_html):
+                      baseline_html, race_deadline):
     """Try every hard court once, in priority order.
 
     Returns the court number only once the booking is verified on 'My Booked
     Courts'; otherwise None. Propagates UnconfirmedBooking (stop -- retrying
-    other courts could double-book).
+    other courts could double-book). Raises RaceTimeLimit if race_deadline
+    (time.monotonic()) passes before the next court is attempted.
     """
     for court_number, item_id in HARD_COURTS:
+        if not dry_run and time.monotonic() >= race_deadline:
+            raise RaceTimeLimit(f"stopped before court #{court_number}")
         log(f"Attempting court #{court_number} at {BOOKING_START_TIME} on {target_date}...")
         try:
             if attempt_booking(session, item_id, court_number, target_date, partner_member_id,
                                 partner_name, dry_run):
                 if verify_booking(session, baseline_html, target_date):
                     return court_number
-                log(f"  Court #{court_number}: success redirect but NO booking found on "
-                    f"My Booked Courts -- false success, moving on.")
+                log(f"  Court #{court_number}: NO booking found on My Booked Courts "
+                    f"after a success redirect or timeout -- moving on.")
         except requests.RequestException as e:
             log(f"  Request error on court #{court_number}: {e}")
     return None
@@ -429,7 +454,9 @@ def run(args, target_date, partner_member_id, partner_name, partner_email):
             wait_until(target_open)
         log("Firing.")
 
-    deadline = time.monotonic() + RETRY_TOTAL_SECS
+    fired_at = time.monotonic()
+    deadline = fired_at + RETRY_TOTAL_SECS
+    race_deadline = fired_at + RACE_TIME_LIMIT_SECS
     booked_court = None
     round_num = 0
     try:
@@ -437,13 +464,16 @@ def run(args, target_date, partner_member_id, partner_name, partner_email):
             round_num += 1
             log(f"--- Round {round_num} ---")
             booked_court = run_booking_round(session, target_date, partner_member_id,
-                                              partner_name, args.dry_run, baseline_html)
+                                              partner_name, args.dry_run, baseline_html,
+                                              race_deadline)
             if booked_court or args.dry_run:
                 break
             if time.monotonic() >= deadline:
                 log(f"Retry window exhausted ({RETRY_TOTAL_SECS}s) -- giving up.")
                 break
             time.sleep(RETRY_INTERVAL_SECS)
+    except RaceTimeLimit as e:
+        log(f"Race time limit ({RACE_TIME_LIMIT_SECS}s) reached -- {e}, giving up.")
     except UnconfirmedBooking as e:
         log(f"UNCONFIRMED: server reported success but verification failed: {e}")
         send_notification(
@@ -470,11 +500,13 @@ def run(args, target_date, partner_member_id, partner_name, partner_email):
         log_booking_history(target_date, booked_court, BOOKING_START_TIME, "SUCCESS",
                              f"partner={partner_name}")
     else:
-        log("FAILURE: no court available after all retries.")
+        elapsed = time.monotonic() - fired_at
+        log(f"FAILURE: no court booked after {round_num} round(s), {elapsed:.0f}s.")
         send_notification(
             subject=f"Tennis booking FAILED: {target_date}",
             body=f"Could not book any hard court for {target_date} 8:00-9:30 PM "
-                 f"after {RETRY_TOTAL_SECS}s of retries.",
+                 f"({round_num} round(s) over {elapsed:.0f}s; the race stops after "
+                 f"{RACE_TIME_LIMIT_SECS}s). See booking.log for details.",
         )
         log_booking_history(target_date, None, BOOKING_START_TIME, "FAILURE", "no court available")
 
