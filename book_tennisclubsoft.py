@@ -278,7 +278,14 @@ def attempt_booking(session, court_item_id, court_number, target_date, partner_m
         log(f"  [dry-run] would POST court #{court_number} (item={court_item_id}) "
             f"for {target_date} {BOOKING_START_TIME}")
         return False
-    resp = session.post(RESERVE_URL, files=files, allow_redirects=False, timeout=90)
+    try:
+        resp = session.post(RESERVE_URL, files=files, allow_redirects=False, timeout=90)
+    except requests.Timeout:
+        # The server may still commit this booking after we stop waiting, so a
+        # timeout is "unknown", not "rejected" -- the caller verifies on My
+        # Booked Courts before moving on to another court.
+        log(f"  Court #{court_number}: POST timed out -- checking whether it went through.")
+        return True
     location = resp.headers.get("Location", "")
     if resp.status_code == 302 and SUCCESS_REDIRECT in location:
         log(f"  Court #{court_number}: server returned success redirect ({location}).")
@@ -382,14 +389,19 @@ def run_booking_round(state, target_date, partner_member_id, partner_name, dry_r
     i = 0
     while i < len(HARD_COURTS):
         court_number, item_id = HARD_COURTS[i]
+        # Enforce the retry window before every court, not only between rounds:
+        # at ~60s per response one round of 13 courts would run 10+ minutes.
+        if not dry_run and time.monotonic() >= deadline:
+            log(f"  Retry window exhausted before court #{court_number} -- stopping.")
+            return None
         log(f"Attempting court #{court_number} at {BOOKING_START_TIME} on {target_date}...")
         try:
             if attempt_booking(state["session"], item_id, court_number, target_date,
                                 partner_member_id, partner_name, dry_run):
                 if verify_booking(state["session"], baseline_html, target_date):
                     return court_number
-                log(f"  Court #{court_number}: success redirect but NO booking found on "
-                    f"My Booked Courts -- false success, moving on.")
+                log(f"  Court #{court_number}: NO booking found on My Booked Courts "
+                    f"after a success redirect or timeout -- moving on.")
         except SessionBroken:
             state["session_errors"] += 1
             if time.monotonic() >= deadline:
